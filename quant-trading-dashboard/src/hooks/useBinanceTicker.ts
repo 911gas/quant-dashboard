@@ -31,33 +31,62 @@ export function useBinanceTicker(symbol: string): UseBinanceTickerResult {
     };
   }, [symbol]);
 
+  // Auto-reconnect (exponential backoff) kalau koneksi putus -- misalnya
+  // karena jaringan seluler yang kurang stabil atau Binance memutus koneksi
+  // setelah 24 jam (perilaku yang memang terdokumentasi dari Binance).
   useEffect(() => {
-    const streamName = `${symbol.toLowerCase()}@ticker`;
-    const ws = new WebSocket(`${BINANCE_WS_BASE}/${streamName}`);
+    let isActive = true;
+    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let reconnectDelay = 1000;
+    let ws: WebSocket | null = null;
 
-    ws.onopen = () => setIsConnected(true);
-    ws.onclose = () => setIsConnected(false);
-    ws.onerror = () => setIsConnected(false);
+    function connect() {
+      if (!isActive) return;
 
-    ws.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        setTicker({
-          symbol: payload.s,
-          lastPrice: parseFloat(payload.c),
-          priceChangePercent: parseFloat(payload.P),
-          highPrice: parseFloat(payload.h),
-          lowPrice: parseFloat(payload.l),
-          volume: parseFloat(payload.v),
-          quoteVolume: parseFloat(payload.q),
-        });
-      } catch {
-        // abaikan pesan yang tidak bisa diparse
-      }
-    };
+      const streamName = `${symbol.toLowerCase()}@ticker`;
+      ws = new WebSocket(`${BINANCE_WS_BASE}/${streamName}`);
+
+      ws.onopen = () => {
+        if (!isActive) return;
+        setIsConnected(true);
+        reconnectDelay = 1000;
+      };
+
+      ws.onclose = () => {
+        if (!isActive) return;
+        setIsConnected(false);
+        reconnectTimeout = setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          setTicker({
+            symbol: payload.s,
+            lastPrice: parseFloat(payload.c),
+            priceChangePercent: parseFloat(payload.P),
+            highPrice: parseFloat(payload.h),
+            lowPrice: parseFloat(payload.l),
+            volume: parseFloat(payload.v),
+            quoteVolume: parseFloat(payload.q),
+          });
+        } catch {
+          // abaikan pesan yang tidak bisa diparse
+        }
+      };
+    }
+
+    connect();
 
     return () => {
-      ws.close();
+      isActive = false;
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+      ws?.close();
     };
   }, [symbol]);
 

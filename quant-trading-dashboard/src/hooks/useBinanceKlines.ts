@@ -45,60 +45,90 @@ export function useBinanceKlines(symbol: string, interval: string): UseBinanceKl
     };
   }, [symbol, interval]);
 
-  // 2. Buka koneksi WebSocket untuk update candle secara real-time
+  // 2. Buka koneksi WebSocket untuk update candle secara real-time, dengan
+  // auto-reconnect (exponential backoff) kalau koneksi putus -- misalnya
+  // karena jaringan seluler yang kurang stabil atau Binance memutus koneksi
+  // setelah 24 jam (perilaku yang memang terdokumentasi dari Binance).
   useEffect(() => {
-    const streamName = `${symbol.toLowerCase()}@kline_${interval}`;
-    const ws = new WebSocket(`${BINANCE_WS_BASE}/${streamName}`);
-    wsRef.current = ws;
+    let isActive = true;
+    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let reconnectDelay = 1000;
+    let ws: WebSocket | null = null;
 
-    ws.onopen = () => setIsConnected(true);
-    ws.onclose = () => setIsConnected(false);
-    ws.onerror = () => setIsConnected(false);
+    function connect() {
+      if (!isActive) return;
 
-    ws.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        const k = payload.k;
-        if (!k) return;
+      const streamName = `${symbol.toLowerCase()}@kline_${interval}`;
+      ws = new WebSocket(`${BINANCE_WS_BASE}/${streamName}`);
+      wsRef.current = ws;
 
-        const updatedKline: Kline = {
-          openTime: k.t,
-          open: parseFloat(k.o),
-          high: parseFloat(k.h),
-          low: parseFloat(k.l),
-          close: parseFloat(k.c),
-          volume: parseFloat(k.v),
-          closeTime: k.T,
-          isClosed: k.x,
-        };
+      ws.onopen = () => {
+        if (!isActive) return;
+        setIsConnected(true);
+        reconnectDelay = 1000; // reset jeda setelah berhasil konek lagi
+      };
 
-        setKlines((prev) => {
-          if (prev.length === 0) return [updatedKline];
-          const last = prev[prev.length - 1];
+      ws.onclose = () => {
+        if (!isActive) return;
+        setIsConnected(false);
+        reconnectTimeout = setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+      };
 
-          if (last.openTime === updatedKline.openTime) {
-            // Update candle yang sedang berjalan (belum closed)
-            const next = [...prev];
-            next[next.length - 1] = updatedKline;
-            return next;
-          }
+      ws.onerror = () => {
+        // onerror biasanya langsung diikuti onclose, yang menangani reconnect-nya.
+        ws?.close();
+      };
 
-          if (updatedKline.openTime > last.openTime) {
-            // Candle baru terbentuk
-            const next = [...prev, updatedKline];
-            if (next.length > 500) next.shift();
-            return next;
-          }
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          const k = payload.k;
+          if (!k) return;
 
-          return prev;
-        });
-      } catch {
-        // abaikan pesan yang tidak bisa diparse
-      }
-    };
+          const updatedKline: Kline = {
+            openTime: k.t,
+            open: parseFloat(k.o),
+            high: parseFloat(k.h),
+            low: parseFloat(k.l),
+            close: parseFloat(k.c),
+            volume: parseFloat(k.v),
+            closeTime: k.T,
+            isClosed: k.x,
+          };
+
+          setKlines((prev) => {
+            if (prev.length === 0) return [updatedKline];
+            const last = prev[prev.length - 1];
+
+            if (last.openTime === updatedKline.openTime) {
+              // Update candle yang sedang berjalan (belum closed)
+              const next = [...prev];
+              next[next.length - 1] = updatedKline;
+              return next;
+            }
+
+            if (updatedKline.openTime > last.openTime) {
+              // Candle baru terbentuk
+              const next = [...prev, updatedKline];
+              if (next.length > 500) next.shift();
+              return next;
+            }
+
+            return prev;
+          });
+        } catch {
+          // abaikan pesan yang tidak bisa diparse
+        }
+      };
+    }
+
+    connect();
 
     return () => {
-      ws.close();
+      isActive = false;
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+      ws?.close();
       wsRef.current = null;
     };
   }, [symbol, interval]);
